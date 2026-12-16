@@ -4,7 +4,9 @@
  * Node.js + Express + JSON-file persistence (zero native deps).
  * - Club organizers (PIN-protected) create sessions, generate rounds, enter scores.
  * - Members open a share URL (/s/:token) and watch pairings / scores / standings
- *   update automatically (polling). Read-only, plus "find my court" by tapping a name.
+ *   update automatically (polling). They can also enter the score of an
+ *   unplayed match in the latest round; corrections are organizer-only.
+ *   Plus "find my court" by tapping a name.
  */
 const express = require('express');
 const fs = require('fs');
@@ -304,16 +306,31 @@ function warmupHtml(session) {
     w.playerIds.map((id) => `<span class="chip name-tap" data-name="${esc(nameOf(id))}">${esc(nameOf(id))}</span>`).join('') +
     `</div>`).join('');
 }
-function roundHtml(session, round) {
+// member-entered scores: strict validation (integers 0..99, no empty / negative / huge values)
+function parseScoreValue(v) {
+  if (v == null || String(v).trim() === '') return null;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0 || n > 99) return null;
+  return n;
+}
+function roundHtml(session, round, memberToken) {
   const stats = dayStats(session);
-  return `<h3>ラウンド ${round.number}</h3>` + round.matches.map((m) => {
+  return `<h3>ラウンド ${round.number}</h3>` + round.matches.map((m, mi) => {
     const played = m.scoreA != null && m.scoreB != null;
     const aWin = played && m.scoreA > m.scoreB, bWin = played && m.scoreB > m.scoreA;
     const team = (ids, win) => `<div class="team${win ? ' win' : ''}">` +
       ids.map((id) => `<span class="name-tap" data-name="${esc(nameOf(id))}">${esc(nameOf(id))}</span>`).join(' ・ ') + `</div>`;
+    const form = (!played && memberToken)
+      ? `<form method="post" action="/s/${memberToken}/score" style="text-align:center;margin-top:6px">
+         <input type="hidden" name="matchId" value="${round.number}:${mi}">
+         <input type="number" name="scoreA" min="0" max="99" inputmode="numeric" required> -
+         <input type="number" name="scoreB" min="0" max="99" inputmode="numeric" required>
+         <button class="sub">スコアを送信</button></form>`
+      : '';
     return `<div class="court"><span class="no">コート${m.court}</span>
-      ${team(m.teamA, aWin)}<div class="vs">${played ? `<span class="score">${m.scoreA} - ${m.scoreB}</span>` : 'vs'}</div>${team(m.teamB, bWin)}</div>`;
+      ${team(m.teamA, aWin)}<div class="vs">${played ? `<span class="score">${m.scoreA} - ${m.scoreB}</span>` : 'vs'}</div>${team(m.teamB, bWin)}${form}</div>`;
   }).join('') +
+  (memberToken ? '<p class="muted">自分の試合のスコアはこのページから入力できます。入力済みのスコアの修正は運営者にお願いしてください。</p>' : '') +
   (round.bench.length ? `<p><strong>待機（次のラウンド優先）:</strong> ` +
     round.bench.map((id) => `<span class="chip name-tap" data-name="${esc(nameOf(id))}">${esc(nameOf(id))}</span>`).join('') + `</p>` : '');
 }
@@ -353,6 +370,8 @@ const FIND_MY_COURT_JS = `
   // auto refresh (polling) - keep scroll position roughly
   setInterval(function(){
     if (document.hidden) return;
+    var ae = document.activeElement;
+    if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) return; // don't reload while entering a score
     var y = window.scrollY;
     fetch(location.pathname + '/data').then(function(r){return r.json();}).then(function(d){
       if (d.hash !== window.__plHash) { window.__plHash = d.hash; location.reload(); }
@@ -493,13 +512,13 @@ app.get('/s/:token', (req, res) => {
   const latest = session.rounds[session.rounds.length - 1];
   const shareUrl = baseUrl(req) + '/s/' + session.token;
   res.send(page(`${club ? club.name : ''} ${session.date} の練習`,
-    'メンバー共有ページ（閲覧専用・自動更新）',
+    'メンバー共有ページ（自動更新・自分の試合のスコア入力可）',
     `<div class="card"><div class="notice" id="mybanner">自分の名前をタップすると、自分のコートが目立つようになります。</div>
      <h2>${esc(session.date)} の練習｜${esc(club ? club.name : '')}</h2>
      <p class="muted">${session.courts}コート ／ 参加 ${session.players.filter((x) => x.status === 'present').length}名</p>
      <h3>試合前の練習分け（レベル順）</h3>${warmupHtml(session)}</div>
      <div class="card"><h2>組み合わせ</h2>
-     ${latest ? roundHtml(session, latest) : '<p class="muted">組み合わせはまだ作られていません。運営者が作成すると、ここに自動で表示されます。</p>'}
+     ${latest ? roundHtml(session, latest, session.token) : '<p class="muted">組み合わせはまだ作られていません。運営者が作成すると、ここに自動で表示されます。</p>'}
      ${session.rounds.length > 1 ? '<p class="muted">過去のラウンドは運営画面で確認できます。</p>' : ''}
      </div>
      <div class="card"><h2>今日の順位</h2>${standingsHtml(session)}</div>
@@ -508,6 +527,24 @@ app.get('/s/:token', (req, res) => {
      <p class="muted">このQRコードを読み取ると、このページが開きます。</p></div>
      <script>window.__plHash=${JSON.stringify(sessionHash(session))};</script>
      ${FIND_MY_COURT_JS}`));
+});
+// member score entry (share-token protected; only for matches without a score yet)
+app.post('/s/:token/score', (req, res) => {
+  const session = sessionByToken(req.params.token);
+  if (!session) return res.status(404).send('セッションが見つかりません。');
+  const parts = String(req.body.matchId || '').split(':');
+  const round = session.rounds.find((r) => r.number === Number(parts[0]));
+  const m = round && round.matches[Number(parts[1])];
+  if (!m) return res.status(400).send('試合が見つかりません。');
+  if (m.scoreA != null && m.scoreB != null) {
+    return res.status(409).send('この試合のスコアは入力済みです。修正は運営者にお願いしてください。');
+  }
+  const a = parseScoreValue(req.body.scoreA);
+  const b = parseScoreValue(req.body.scoreB);
+  if (a == null || b == null) return res.status(400).send('スコアは0〜99の整数で入力してください。');
+  m.scoreA = a; m.scoreB = b;
+  recomputeRatings(); saveDb();
+  res.redirect('/s/' + session.token);
 });
 app.get('/s/:token/data', (req, res) => {
   const session = sessionByToken(req.params.token);
