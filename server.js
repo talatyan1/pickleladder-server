@@ -511,12 +511,20 @@ app.get('/s/:token', (req, res) => {
   const club = clubById(session.clubId);
   const latest = session.rounds[session.rounds.length - 1];
   const shareUrl = baseUrl(req) + '/s/' + session.token;
+  const staff = session.players.filter((x) => x.status === 'hold')
+    .map((x) => playerById(x.playerId)).filter(Boolean);
+  const staffHtml = staff.length
+    ? `<div class="card"><h2>スタッフ</h2>` +
+      staff.map((p) => `<span class="chip">${esc(p.name)}</span>`).join('') +
+      `<p class="muted">スタッフは当日の運営担当です。組み合わせ・順位には含まれません。</p></div>`
+    : '';
   res.send(page(`${club ? club.name : ''} ${session.date} の練習`,
     'メンバー共有ページ（自動更新・自分の試合のスコア入力可）',
     `<div class="card"><div class="notice" id="mybanner">自分の名前をタップすると、自分のコートが目立つようになります。</div>
      <h2>${esc(session.date)} の練習｜${esc(club ? club.name : '')}</h2>
-     <p class="muted">${session.courts}コート ／ 参加 ${session.players.filter((x) => x.status === 'present').length}名</p>
+     <p class="muted">${session.courts}コート ／ 参加 ${session.players.filter((x) => x.status === 'present').length}名 ／ スタッフ ${staff.length}名</p>
      <h3>試合前の練習分け（レベル順）</h3>${warmupHtml(session)}</div>
+     ${staffHtml}
      <div class="card"><h2>組み合わせ</h2>
      ${latest ? roundHtml(session, latest, session.token) : '<p class="muted">組み合わせはまだ作られていません。運営者が作成すると、ここに自動で表示されます。</p>'}
      ${session.rounds.length > 1 ? '<p class="muted">過去のラウンドは運営画面で確認できます。</p>' : ''}
