@@ -1,0 +1,19 @@
+{
+  "name": "pickleladder-server",
+  "version": "1.0.0",
+  "description": "PickleLadder server edition - shared live pairings for pickleball clubs",
+  "main": "index.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "express": "^5.3.0",
+    "qrcode": "^1.5.4"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
