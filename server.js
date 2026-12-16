@@ -3,10 +3,11 @@
  * PickleLadder Server Edition
  * Node.js + Express + JSON-file persistence (zero native deps).
  * - Club organizers (PIN-protected) create sessions, generate rounds, enter scores.
+ *   Score entry is organizer-only (member share page is read-only).
  * - Members open a share URL (/s/:token) and watch pairings / scores / standings
- *   update automatically (polling). They can also enter the score of an
- *   unplayed match in the latest round; corrections are organizer-only.
- *   Plus "find my court" by tapping a name.
+ *   update automatically (polling). Plus "find my court" by tapping a name.
+ * - Players may carry a `staff` flag (independent of present/hold/absent status):
+ *   staff organize the day and may also play. Missing flag = false (legacy data).
  */
 const express = require('express');
 const fs = require('fs');
@@ -74,7 +75,7 @@ function findOrCreatePlayer(clubId, rawName) {
   if (!p) {
     p = {
       id: 'PL-' + String(db.nextPlayerSeq++).padStart(6, '0'),
-      clubId, name, rating: RATING_START,
+      clubId, name, rating: RATING_START, staff: false,
       games: 0, wins: 0, losses: 0, pointsFor: 0, pointsAgainst: 0,
     };
     db.players.push(p);
@@ -281,6 +282,7 @@ button.danger{background:#b3261e}
 input,select,textarea{font-size:16px;padding:10px;border:1px solid #c9d4cd;border-radius:8px;width:100%;margin:4px 0 10px}
 input[type=number]{width:80px;text-align:center}
 label{font-size:13px;color:var(--muted)}
+.badge{display:inline-block;background:#f0b429;color:#123;border-radius:6px;padding:1px 7px;font-size:12px;font-weight:700;margin-left:6px;vertical-align:middle}
 .chip{display:inline-block;background:#e8efec;border-radius:999px;padding:4px 10px;margin:2px;font-size:14px}
 .chip.me{background:var(--green);color:#fff;font-weight:700}
 .name-tap{cursor:pointer}
@@ -296,6 +298,8 @@ function page(title, sub, body) {
 <body><header><h1>🏓 PickleLadder</h1><div class="sub">${esc(sub || '')}</div></header>
 <main>${body}</main><footer>PickleLadder — ピックルボールのラダー練習アプリ</footer></body></html>`;
 }
+const isStaff = (p) => !!(p && p.staff === true); // legacy records have no flag -> false
+const staffBadge = (p) => isStaff(p) ? '<span class="badge">スタッフ</span>' : '';
 const nameOf = (id) => { const p = playerById(id); return p ? p.name : '(不明)'; };
 const ratingOf = (id) => { const p = playerById(id); return p ? fmtR(p.rating) : '-'; };
 
@@ -306,13 +310,6 @@ function warmupHtml(session) {
     w.playerIds.map((id) => `<span class="chip name-tap" data-name="${esc(nameOf(id))}">${esc(nameOf(id))}</span>`).join('') +
     `</div>`).join('');
 }
-// member-entered scores: strict validation (integers 0..99, no empty / negative / huge values)
-function parseScoreValue(v) {
-  if (v == null || String(v).trim() === '') return null;
-  const n = Number(v);
-  if (!Number.isInteger(n) || n < 0 || n > 99) return null;
-  return n;
-}
 function roundHtml(session, round, memberToken) {
   const stats = dayStats(session);
   return `<h3>ラウンド ${round.number}</h3>` + round.matches.map((m, mi) => {
@@ -320,17 +317,10 @@ function roundHtml(session, round, memberToken) {
     const aWin = played && m.scoreA > m.scoreB, bWin = played && m.scoreB > m.scoreA;
     const team = (ids, win) => `<div class="team${win ? ' win' : ''}">` +
       ids.map((id) => `<span class="name-tap" data-name="${esc(nameOf(id))}">${esc(nameOf(id))}</span>`).join(' ・ ') + `</div>`;
-    const form = (!played && memberToken)
-      ? `<form method="post" action="/s/${memberToken}/score" style="text-align:center;margin-top:6px">
-         <input type="hidden" name="matchId" value="${round.number}:${mi}">
-         <input type="number" name="scoreA" min="0" max="99" inputmode="numeric" required> -
-         <input type="number" name="scoreB" min="0" max="99" inputmode="numeric" required>
-         <button class="sub">スコアを送信</button></form>`
-      : '';
     return `<div class="court"><span class="no">コート${m.court}</span>
-      ${team(m.teamA, aWin)}<div class="vs">${played ? `<span class="score">${m.scoreA} - ${m.scoreB}</span>` : 'vs'}</div>${team(m.teamB, bWin)}${form}</div>`;
+      ${team(m.teamA, aWin)}<div class="vs">${played ? `<span class="score">${m.scoreA} - ${m.scoreB}</span>` : 'vs'}</div>${team(m.teamB, bWin)}</div>`;
   }).join('') +
-  (memberToken ? '<p class="muted">自分の試合のスコアはこのページから入力できます。入力済みのスコアの修正は運営者にお願いしてください。</p>' : '') +
+  (memberToken ? '<p class="muted">スコアは運営が入力します。</p>' : '') +
   (round.bench.length ? `<p><strong>待機（次のラウンド優先）:</strong> ` +
     round.bench.map((id) => `<span class="chip name-tap" data-name="${esc(nameOf(id))}">${esc(nameOf(id))}</span>`).join('') + `</p>` : '');
 }
@@ -338,7 +328,7 @@ function standingsHtml(session) {
   const rows = standings(session);
   if (!rows.length) return '<p class="muted">まだ順位がありません。</p>';
   return `<table><tr><th>順位</th><th>名前</th><th>勝-敗</th><th>勝率</th><th>得失</th><th>PL</th></tr>` +
-    rows.map((r, i) => `<tr><td>${i + 1}</td><td><span class="name-tap" data-name="${esc(r.player.name)}">${esc(r.player.name)}</span></td>
+    rows.map((r, i) => `<tr><td>${i + 1}</td><td><span class="name-tap" data-name="${esc(r.player.name)}">${esc(r.player.name)}</span>${staffBadge(r.player)}</td>
       <td>${r.wins}-${r.losses}</td><td>${r.games ? Math.round(r.winRate * 100) + '%' : '-'}</td>
       <td>${r.diff > 0 ? '+' : ''}${r.diff}</td><td>${fmtR(r.player.rating)}</td></tr>`).join('') + `</table>`;
 }
@@ -382,7 +372,7 @@ const FIND_MY_COURT_JS = `
 function sessionHash(session) {
   return crypto.createHash('md5').update(JSON.stringify({
     r: session.rounds, w: session.warmup, p: session.players,
-    pl: db.players.map((p) => [p.id, p.rating, p.games]),
+    pl: db.players.map((p) => [p.id, p.rating, p.games, p.staff ? 1 : 0]),
   })).digest('hex');
 }
 
@@ -463,7 +453,7 @@ app.get('/club/:code', (req, res) => {
      <br><a href="/s/${s.token}">メンバー共有ページ</a>
      ${admin ? ` ／ <a href="/admin/s/${s.id}">運営画面</a>` : ''}</div>`).join('') || '<p class="muted">まだ練習がありません。</p>';
   const playerRows = players.map((p, i) =>
-    `<tr><td>${i + 1}</td><td>${esc(p.name)}</td><td>${p.id}</td><td>${fmtR(p.rating)}</td>
+    `<tr><td>${i + 1}</td><td>${esc(p.name)}${staffBadge(p)}</td><td>${p.id}</td><td>${fmtR(p.rating)}</td>
      <td>${levelBand(p.rating)}</td><td>${p.wins}-${p.losses}</td></tr>`).join('');
   res.send(page(club.name, `クラブコード: ${club.code}`,
     `<div class="card"><h2>${esc(club.name)}</h2>
@@ -512,14 +502,14 @@ app.get('/s/:token', (req, res) => {
   const latest = session.rounds[session.rounds.length - 1];
   const shareUrl = baseUrl(req) + '/s/' + session.token;
   const staff = session.players.filter((x) => x.status === 'hold')
-    .map((x) => playerById(x.playerId)).filter(Boolean);
+    .map((x) => playerById(x.playerId)).filter((p) => isStaff(p));
   const staffHtml = staff.length
     ? `<div class="card"><h2>スタッフ</h2>` +
       staff.map((p) => `<span class="chip">${esc(p.name)}</span>`).join('') +
       `<p class="muted">スタッフは当日の運営担当です。組み合わせ・順位には含まれません。</p></div>`
     : '';
   res.send(page(`${club ? club.name : ''} ${session.date} の練習`,
-    'メンバー共有ページ（自動更新・自分の試合のスコア入力可）',
+    'メンバー共有ページ（自動更新・閲覧専用）',
     `<div class="card"><div class="notice" id="mybanner">自分の名前をタップすると、自分のコートが目立つようになります。</div>
      <h2>${esc(session.date)} の練習｜${esc(club ? club.name : '')}</h2>
      <p class="muted">${session.courts}コート ／ 参加 ${session.players.filter((x) => x.status === 'present').length}名 ／ スタッフ ${staff.length}名</p>
@@ -536,23 +526,12 @@ app.get('/s/:token', (req, res) => {
      <script>window.__plHash=${JSON.stringify(sessionHash(session))};</script>
      ${FIND_MY_COURT_JS}`));
 });
-// member score entry (share-token protected; only for matches without a score yet)
+// member score entry is disabled: scores are entered by organizers only.
+// The route stays as a stub so stale member pages fail politely without effect.
 app.post('/s/:token/score', (req, res) => {
   const session = sessionByToken(req.params.token);
   if (!session) return res.status(404).send('セッションが見つかりません。');
-  const parts = String(req.body.matchId || '').split(':');
-  const round = session.rounds.find((r) => r.number === Number(parts[0]));
-  const m = round && round.matches[Number(parts[1])];
-  if (!m) return res.status(400).send('試合が見つかりません。');
-  if (m.scoreA != null && m.scoreB != null) {
-    return res.status(409).send('この試合のスコアは入力済みです。修正は運営者にお願いしてください。');
-  }
-  const a = parseScoreValue(req.body.scoreA);
-  const b = parseScoreValue(req.body.scoreB);
-  if (a == null || b == null) return res.status(400).send('スコアは0〜99の整数で入力してください。');
-  m.scoreA = a; m.scoreB = b;
-  recomputeRatings(); saveDb();
-  res.redirect('/s/' + session.token);
+  return res.status(403).send('スコアは運営が入力します。メンバーからのスコア入力はできません。');
 });
 app.get('/s/:token/data', (req, res) => {
   const session = sessionByToken(req.params.token);
@@ -578,13 +557,17 @@ app.get('/admin/s/:id', (req, res) => {
   const statusLabel = { present: '参加', hold: '保留', absent: '不参加' };
   const rosterRows = session.players.map((sp) => {
     const p = playerById(sp.playerId);
-    return `<tr><td>${esc(p ? p.name : sp.playerId)}</td><td>${p ? fmtR(p.rating) : ''}</td>
+    return `<tr><td>${esc(p ? p.name : sp.playerId)}${staffBadge(p)}</td><td>${p ? fmtR(p.rating) : ''}</td>
      <td>${statusLabel[sp.status] || sp.status}</td>
      <td><form method="post" action="/admin/s/${session.id}/status" style="display:flex;gap:4px">
        <input type="hidden" name="playerId" value="${sp.playerId}">
        <select name="status" style="width:auto;margin:0">
          ${['present', 'hold', 'absent'].map((v) => `<option value="${v}"${v === sp.status ? ' selected' : ''}>${statusLabel[v]}</option>`).join('')}
-       </select><button class="sub">変更</button></form></td></tr>`;
+       </select><button class="sub">変更</button></form>
+     <form method="post" action="/admin/s/${session.id}/staff" style="margin-top:4px">
+       <input type="hidden" name="playerId" value="${sp.playerId}">
+       <input type="hidden" name="staff" value="${isStaff(p) ? '0' : '1'}">
+       <button class="sub">${isStaff(p) ? 'スタッフを外す' : 'スタッフにする'}</button></form></td></tr>`;
   }).join('');
   const roundsHtml = session.rounds.map((r) => {
     const forms = r.matches.map((m, mi) =>
@@ -643,6 +626,16 @@ app.post('/admin/s/:id/status', (req, res) => {
   const sp = session.players.find((x) => x.playerId === req.body.playerId);
   if (sp && ['present', 'hold', 'absent'].includes(req.body.status)) {
     sp.status = req.body.status; buildWarmup(session); saveDb();
+  }
+  res.redirect('/admin/s/' + session.id);
+});
+app.post('/admin/s/:id/staff', (req, res) => {
+  const session = sessionById(req.params.id); if (!session) return res.status(404).send('not found');
+  if (!requireAdmin(req, res, clubById(session.clubId))) return;
+  const p = playerById(req.body.playerId);
+  if (p && session.players.some((x) => x.playerId === p.id)) {
+    p.staff = req.body.staff === '1';
+    saveDb();
   }
   res.redirect('/admin/s/' + session.id);
 });
